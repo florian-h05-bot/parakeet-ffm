@@ -182,9 +182,6 @@
           <version>3.12.0</version>
           <configuration>
             <doclint>all,-missing</doclint>
-            <additionalOptions>
-              <additionalOption>--enable-preview</additionalOption>
-            </additionalOptions>
           </configuration>
           <executions>
             <execution>

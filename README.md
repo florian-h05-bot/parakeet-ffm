@@ -42,26 +42,21 @@ The package is distributed through [Maven Central](https://central.sonatype.com/
 </dependency>
 ```
 
-When compiling and running your project on Java 21, enable preview features:
+Compile your project for Java 25 or newer:
 
 ```xml
-<plugin>
-    <groupId>org.apache.maven.plugins</groupId>
-    <artifactId>maven-compiler-plugin</artifactId>
-    <configuration>
-        <release>21</release>
-        <compilerArgs>
-            <arg>--enable-preview</arg>
-        </compilerArgs>
-    </configuration>
-</plugin>
+<properties>
+    <maven.compiler.release>25</maven.compiler.release>
+</properties>
 ```
 
-Run your application with:
+Run your application with native access enabled:
 
 ```shell
-java --enable-preview --enable-native-access=ALL-UNNAMED -jar your-app.jar
+java --enable-native-access=ALL-UNNAMED -jar your-app.jar
 ```
+
+On the module path, use `--enable-native-access=io.github.jvoiceproject.parakeet` instead.
 
 ### Gradle
 
@@ -74,12 +69,14 @@ dependencies {
     implementation 'io.github.jvoice-project:parakeet-ffm:+' // gets latest version
 }
 
-tasks.withType(JavaCompile).configureEach {
-    options.compilerArgs.add('--enable-preview')
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
 }
 
 tasks.withType(JavaExec).configureEach {
-    jvmArgs(['--enable-preview', '--enable-native-access=ALL-UNNAMED'])
+    jvmArgs('--enable-native-access=ALL-UNNAMED')
 }
 ```
 
@@ -127,12 +124,18 @@ When a model fails to load, the exception message includes the reason logged by 
 
 GGUF models can be downloaded from [mudler/parakeet-cpp-gguf](https://huggingface.co/mudler/parakeet-cpp-gguf).
 
+Call `Parakeet.loadLibrary()` once before using any other API: it extracts and links the native library for the current platform.
+Calling it again has no effect.
+Loading a model before the library is loaded throws an `IllegalStateException`.
+
 ### Simple Offline Transcription
 
 ```java
 import io.github.jvoiceproject.parakeet.Parakeet;
 import io.github.jvoiceproject.parakeet.ParakeetModel;
 import java.nio.file.Path;
+
+Parakeet.loadLibrary();
 
 try (ParakeetModel model = Parakeet.loadModel(Path.of("tdt_ctc-110m-q8_0.gguf"))) {
     String transcript = model.transcribe(Path.of("audio.wav"));
@@ -150,12 +153,14 @@ import io.github.jvoiceproject.parakeet.transcribe.Transcription;
 import io.github.jvoiceproject.parakeet.transcribe.Word;
 import java.nio.file.Path;
 
+Parakeet.loadLibrary();
+
 try (ParakeetModel model = Parakeet.loadModel(Path.of("tdt_ctc-110m-q8_0.gguf"))) {
     Transcription result = model.transcribeWithTimestamps(Path.of("audio.wav"), TranscribeOptions.DEFAULT);
     System.out.println("Full text: " + result.text());
 
     for (Word word : result.words()) {
-        System.out.printf("[%0.2fs - %0.2fs] %s (confidence: %0.2f)%n",
+        System.out.printf("[%.2fs - %.2fs] %s (confidence: %.2f)%n",
             word.start(), word.end(), word.text(), word.confidence());
     }
 }
@@ -170,8 +175,9 @@ import io.github.jvoiceproject.parakeet.Parakeet;
 import io.github.jvoiceproject.parakeet.ParakeetModel;
 import io.github.jvoiceproject.parakeet.transcribe.TranscribeStreamResult;
 import io.github.jvoiceproject.parakeet.transcribe.TranscribeStream;
-
 import java.nio.file.Path;
+
+Parakeet.loadLibrary();
 
 try (ParakeetModel model = Parakeet.loadModel(Path.of("realtime_eou_120m-v1-q8_0.gguf"));
      TranscribeStream stream = model.startTranscribeStream()) {
@@ -203,6 +209,8 @@ import io.github.jvoiceproject.parakeet.vad.VadResult;
 import io.github.jvoiceproject.parakeet.vad.VadSegment;
 import java.nio.file.Path;
 
+Parakeet.loadLibrary();
+
 try (ParakeetModel vad = Parakeet.loadModel(Path.of("silero-vad-f16.gguf"))) {
     VadOptions options = VadOptions.builder()
             .threshold(0.5)
@@ -211,7 +219,7 @@ try (ParakeetModel vad = Parakeet.loadModel(Path.of("silero-vad-f16.gguf"))) {
 
     VadResult result = vad.detectSpeech(Path.of("audio.wav"), options);
     for (VadSegment segment : result.segments()) {
-        System.out.printf("Speech detected: %0.2fs - %0.2fs%n", segment.start(), segment.end());
+        System.out.printf("Speech detected: %.2fs - %.2fs%n", segment.start(), segment.end());
     }
 }
 ```
@@ -262,7 +270,7 @@ By default, `parakeet-ffm` checks `parakeet.library.path` before falling back to
 To test or benchmark against a custom build (e.g., compiled with `-march=native` or CUDA):
 
 ```shell
-java --enable-preview --enable-native-access=io.github.jvoiceproject.parakeet -Dparakeet.library.path="/path/to/custom/parakeet/build" -jar ...
+java --enable-native-access=ALL-UNNAMED -Dparakeet.library.path="/path/to/custom/parakeet/build" -jar ...
 ```
 
 ### Java Build & Tests

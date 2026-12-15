@@ -1,6 +1,6 @@
 # Building `parakeet-ffm` Native Libraries
 
-`parakeet-ffm` connects Java 21+ via the Foreign Function & Memory (FFM) API to [parakeet.cpp](https://github.com/mudler/parakeet.cpp), an inference engine for NVIDIA Parakeet and Nemotron ASR/VAD models based on [ggml](https://github.com/ggml-org/ggml).
+`parakeet-ffm` connects Java 25+ via the Foreign Function & Memory (FFM) API to [parakeet.cpp](https://github.com/mudler/parakeet.cpp), an inference engine for NVIDIA Parakeet and Nemotron ASR/VAD models based on [ggml](https://github.com/ggml-org/ggml).
 
 This guide explains:
 
@@ -154,17 +154,17 @@ Pass `-Dparakeet.library.path` to the JVM when launching your application:
 
 ```bash
 # Linux
-java --enable-preview --enable-native-access=ALL-UNNAMED \
+java --enable-native-access=ALL-UNNAMED \
      -Dparakeet.library.path="/path/to/build/libparakeet.so" \
      -jar your-app.jar
 
 # Windows
-java --enable-preview --enable-native-access=ALL-UNNAMED ^
+java --enable-native-access=ALL-UNNAMED ^
      -Dparakeet.library.path="C:\path\to\build\parakeet.dll" ^
      -jar your-app.jar
 
 # macOS
-java --enable-preview --enable-native-access=ALL-UNNAMED \
+java --enable-native-access=ALL-UNNAMED \
      -Dparakeet.library.path="/path/to/build/libparakeet.dylib" \
      -jar your-app.jar
 ```
@@ -174,7 +174,7 @@ java --enable-preview --enable-native-access=ALL-UNNAMED \
 If you point to a directory, `NativeLibraryLoader` looks for `libparakeet.so` (Linux), `parakeet.dll` (Windows), or `libparakeet.dylib` (macOS) in that directory:
 
 ```bash
-java --enable-preview --enable-native-access=ALL-UNNAMED \
+java --enable-native-access=ALL-UNNAMED \
      -Dparakeet.library.path="/path/to/build" \
      -jar your-app.jar
 ```
@@ -192,7 +192,6 @@ Add the argument to your Surefire / Failsafe configuration or pass it via comman
 ```groovy
 tasks.withType(JavaExec).configureEach {
     jvmArgs([
-        '--enable-preview',
         '--enable-native-access=ALL-UNNAMED',
         '-Dparakeet.library.path=/path/to/build'
     ])
@@ -278,12 +277,14 @@ On minimal Linux installations or Docker containers, the Vulkan loader package i
 sudo apt-get install -y libvulkan1
 ```
 
-### Java Preview Feature Warning / Error
+### Native Access Warning / Error
 
-Java 21 requires both `--enable-preview` and `--enable-native-access`:
+`parakeet-ffm` requires Java 25 or newer. Older Java versions fail with an `UnsupportedClassVersionError`.
+
+The JVM prints a warning about restricted methods, or refuses to call them, unless native access is enabled:
 
 ```bash
-java --enable-preview --enable-native-access=ALL-UNNAMED -jar app.jar
+java --enable-native-access=ALL-UNNAMED -jar app.jar
 ```
 
 If using named modules, replace `ALL-UNNAMED` with your module name or `io.github.jvoiceproject.parakeet`.
