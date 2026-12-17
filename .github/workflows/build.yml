@@ -140,8 +140,9 @@ jobs:
             mkdir -p $BASELINE_DIR/$target
             cp downloaded-artifacts/$target-baseline/* $BASELINE_DIR/$target/
             test -f $BASELINE_DIR/$target/parakeet.properties || { echo "::error::parakeet.properties missing for $target-baseline"; exit 1; }
-            # The baseline libraries must not require any CPU feature
-            grep -qx 'required-cpu-features=' $BASELINE_DIR/$target/parakeet.properties || { echo "::error::$target-baseline is not a baseline build: $(grep required-cpu-features $BASELINE_DIR/$target/parakeet.properties)"; exit 1; }
+            # The baseline libraries must not require any CPU feature (the Windows file has CRLF line endings)
+            FEATURES=$(tr -d '\r' < $BASELINE_DIR/$target/parakeet.properties | grep '^required-cpu-features=' || true)
+            [ "$FEATURES" = 'required-cpu-features=' ] || { echo "::error::$target-baseline is not a baseline build: $FEATURES"; exit 1; }
           done
       - name: Check exported symbols
         run: |
