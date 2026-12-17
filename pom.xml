@@ -30,6 +30,7 @@
   <modules>
     <module>parakeet-ffm</module>
     <module>parakeet-ffm-vulkan</module>
+    <module>parakeet-ffm-cpu-baseline</module>
     <module>parakeet-ffm-benchmark</module>
   </modules>
 

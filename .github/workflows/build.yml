@@ -35,7 +35,9 @@ jobs:
               {"os": "macos-15", "arch": "aarch64", "target": "macos-aarch64"},
               {"os": "windows-latest", "arch": "x86_64", "target": "windows-x86-64"},
               {"os": "ubuntu-24.04", "arch": "x86_64", "platform": "linux/amd64", "target": "linux-x86-64-vulkan", "variant": "vulkan"},
-              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "platform": "linux/arm64", "target": "linux-aarch64-vulkan", "variant": "vulkan"}
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "platform": "linux/arm64", "target": "linux-aarch64-vulkan", "variant": "vulkan"},
+              {"os": "ubuntu-24.04", "arch": "x86_64", "platform": "linux/amd64", "target": "linux-x86-64-baseline", "variant": "baseline"},
+              {"os": "windows-latest", "arch": "x86_64", "target": "windows-x86-64-baseline", "variant": "baseline"}
             ]
           }'
           echo "matrix=$(echo $MATRIX_JSON | jq -c .)" >> $GITHUB_OUTPUT
@@ -65,7 +67,8 @@ jobs:
             --platform ${{ matrix.platform }} \
             --target export \
             --output type=local,dest=dist/lib/ \
-            --file ${{ matrix.variant && format('scripts/Dockerfile.{0}', matrix.variant) || 'scripts/Dockerfile' }} \
+            --file ${{ matrix.variant == 'vulkan' && 'scripts/Dockerfile.vulkan' || 'scripts/Dockerfile' }} \
+            ${{ matrix.variant == 'baseline' && '--build-arg VARIANT=baseline' || '' }} \
             .
       # --- macOS Build Logic ---
       - name: Build (macOS)
@@ -85,11 +88,14 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop' # Forces exit on error
+          $env:VARIANT = '${{ matrix.variant }}'
           .\scripts\build_win.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path dist)) { mkdir dist }
           if (!(Test-Path dist\lib)) { mkdir dist\lib }
-          move-item parakeet-ffm\src\main\resources\io\github\jvoiceproject\parakeet\native\${{ matrix.target }}\*.dll .\dist\lib\
-          move-item parakeet-ffm\src\main\resources\io\github\jvoiceproject\parakeet\native\${{ matrix.target }}\parakeet.properties .\dist\lib\
+          $LIB_DIR = '${{ matrix.variant == 'baseline' && 'parakeet-ffm-cpu-baseline\src\main\resources\io\github\jvoiceproject\parakeet\cpu\baseline\native\windows-x86-64' || format('parakeet-ffm\src\main\resources\io\github\jvoiceproject\parakeet\native\{0}', matrix.target) }}'
+          move-item $LIB_DIR\*.dll .\dist\lib\
+          move-item $LIB_DIR\parakeet.properties .\dist\lib\
       # --- Upload Artifacts ---
       - name: Upload Library
         uses: actions/upload-artifact@v7
@@ -128,16 +134,27 @@ jobs:
             cp downloaded-artifacts/$target-vulkan/* $VULKAN_DIR/$target/
             test -f $VULKAN_DIR/$target/parakeet.properties || { echo "::error::parakeet.properties missing for $target-vulkan"; exit 1; }
           done
+
+          BASELINE_DIR=parakeet-ffm-cpu-baseline/src/main/resources/io/github/jvoiceproject/parakeet/cpu/baseline/native
+          for target in linux-x86-64 windows-x86-64; do
+            mkdir -p $BASELINE_DIR/$target
+            cp downloaded-artifacts/$target-baseline/* $BASELINE_DIR/$target/
+            test -f $BASELINE_DIR/$target/parakeet.properties || { echo "::error::parakeet.properties missing for $target-baseline"; exit 1; }
+            # The baseline libraries must not require any CPU feature
+            grep -qx 'required-cpu-features=' $BASELINE_DIR/$target/parakeet.properties || { echo "::error::$target-baseline is not a baseline build: $(grep required-cpu-features $BASELINE_DIR/$target/parakeet.properties)"; exit 1; }
+          done
       - name: Check exported symbols
         run: |
           if ! command -v llvm-nm >/dev/null || ! command -v llvm-objdump >/dev/null; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm
           fi
           ./scripts/check_exported_symbols.sh parakeet-ffm*/src/main/resources
+      - name: Check instruction set of baseline libraries
+        run: ./scripts/check_baseline_isa.sh parakeet-ffm-cpu-baseline/src/main/resources/io/github/jvoiceproject/parakeet/cpu/baseline/native/linux-x86-64/libparakeet.so
       - name: Bundle resources as tarball
         run: |
           mkdir -p dist
-          tar -cvf dist/resources.tar parakeet-ffm/src/main/resources parakeet-ffm-vulkan/src/main/resources
+          tar -cvf dist/resources.tar parakeet-ffm/src/main/resources parakeet-ffm-vulkan/src/main/resources parakeet-ffm-cpu-baseline/src/main/resources
       - name: Upload resources tarball
         uses: actions/upload-artifact@v7
         with:
@@ -148,7 +165,7 @@ jobs:
       - name: Bundle JAR as tarball
         run: |
           mkdir -p dist/target
-          cp parakeet-ffm/target/parakeet-ffm-*.jar parakeet-ffm-vulkan/target/parakeet-ffm-vulkan-*.jar dist/target/
+          cp parakeet-ffm/target/parakeet-ffm-*.jar parakeet-ffm-vulkan/target/parakeet-ffm-vulkan-*.jar parakeet-ffm-cpu-baseline/target/parakeet-ffm-cpu-baseline-*.jar dist/target/
           rm -f dist/target/*-sources.jar
           tar -cvf dist/jar.tar -C dist/target/ .
       - name: Upload JAR tarball
@@ -221,6 +238,27 @@ jobs:
           else
             ./mvnw $COMMON_OPTS test
           fi
+      - name: Test parakeet-ffm-cpu-baseline on an emulated CPU without AVX2 (Linux x86_64)
+        if: matrix.target == 'linux-x86-64'
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends qemu-user
+          # Surefire needs a JDK layout, so mirror JAVA_HOME with bin/java running under qemu-user,
+          # which emulates a Nehalem CPU (SSE4.2, no AVX)
+          QEMU_JDK=$RUNNER_TEMP/qemu-jdk
+          mkdir -p $QEMU_JDK/bin
+          for e in "$JAVA_HOME"/*; do [ "$(basename "$e")" = bin ] || ln -s "$e" $QEMU_JDK/; done
+          for e in "$JAVA_HOME"/bin/*; do ln -s "$e" $QEMU_JDK/bin/; done
+          rm $QEMU_JDK/bin/java
+          printf '#!/bin/sh\nexec qemu-x86_64 -cpu Nehalem "%s/bin/java" "$@"\n' "$JAVA_HOME" > $QEMU_JDK/bin/java
+          chmod +x $QEMU_JDK/bin/java
+          $QEMU_JDK/bin/java -XX:+PrintFlagsFinal -version | grep -E ' (UseAVX|UseFMA|UseBMI2Instructions) '
+          # parakeet-ffm must skip its bundled AVX2 library and load the add-on's baseline library
+          ./mvnw -B test -pl parakeet-ffm,parakeet-ffm-cpu-baseline \
+            -Dtest=BaselineCpuLibraryIntegrationTest -Dsurefire.failIfNoSpecifiedTests=false \
+            -Djvm=$QEMU_JDK/bin/java -Dparakeet.test.baseline.auto=true | tee baseline-test.log
+          grep -q 'native library of parakeet-ffm-cpu-baseline' baseline-test.log
 
   deploy:
     name: Deploy to Maven Central
@@ -286,5 +324,6 @@ jobs:
           files: |
             parakeet-ffm/target/parakeet-ffm-${{ steps.deploy.outputs.VERSION }}.jar
             parakeet-ffm-vulkan/target/parakeet-ffm-vulkan-${{ steps.deploy.outputs.VERSION }}.jar
+            parakeet-ffm-cpu-baseline/target/parakeet-ffm-cpu-baseline-${{ steps.deploy.outputs.VERSION }}.jar
         env:
           GITHUB_TOKEN: ${{ github.token }}

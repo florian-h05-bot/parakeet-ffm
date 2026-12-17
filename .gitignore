@@ -10,5 +10,7 @@ parakeet-ffm/src/main/resources/io/github/jvoiceproject/parakeet/native/linux-*
 parakeet-ffm/src/main/resources/io/github/jvoiceproject/parakeet/native/macos-*
 parakeet-ffm/src/main/resources/io/github/jvoiceproject/parakeet/native/windows-*
 parakeet-ffm-vulkan/src/main/resources/io/github/jvoiceproject/parakeet/vulkan/native/linux-*
+parakeet-ffm-cpu-baseline/src/main/resources/io/github/jvoiceproject/parakeet/cpu/baseline/native/linux-*
+parakeet-ffm-cpu-baseline/src/main/resources/io/github/jvoiceproject/parakeet/cpu/baseline/native/windows-*
 
 .DS_Store

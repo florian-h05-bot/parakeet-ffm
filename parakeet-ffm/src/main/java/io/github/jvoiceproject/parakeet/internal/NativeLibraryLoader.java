@@ -56,6 +56,8 @@ import java.util.stream.Collectors;
  *       the {@value #BACKEND_PROPERTY} system property. Providers whose library requires CPU
  *       features the CPU is known to lack (see {@link NativeLibraryProvider#requiredCpuFeatures})
  *       are skipped before linking, as executing an unsupported instruction would crash the JVM.
+ *       For x86-64 CPUs without AVX2, the parakeet-ffm-cpu-baseline add-on provides a {@code cpu}
+ *       library with a lower priority than the bundled one.
  * </ol>
  *
  * @author Florian Hotze - Initial contribution
@@ -184,10 +186,15 @@ public final class NativeLibraryLoader {
                     }
                 }
                 LoadedLibrary library = extractAndLink(provider, is);
+                // Several providers may share a backend name (e.g. parakeet-ffm-cpu-baseline), so
+                // name the provider, and report add-ons at a level users see by default.
                 LOGGER.log(
-                        System.Logger.Level.DEBUG,
-                        "Loaded {0} parakeet native library from {1}",
+                        provider instanceof BundledLibraryProvider
+                                ? System.Logger.Level.DEBUG
+                                : System.Logger.Level.INFO,
+                        "Loaded {0} parakeet native library of {1} from {2}",
                         library.backend(),
+                        provider,
                         library.path());
                 return library;
             } catch (IOException | LinkageError e) {
@@ -387,6 +394,14 @@ public final class NativeLibraryLoader {
         return providers;
     }
 
+    /** Maven coordinates of the add-on bundling libraries for x86-64 CPUs without AVX2. */
+    static final String CPU_BASELINE_ARTIFACT =
+            "io.github.jvoice-project:parakeet-ffm-cpu-baseline";
+
+    /** Platforms the {@value #CPU_BASELINE_ARTIFACT} add-on bundles a library for. */
+    private static final Set<String> CPU_BASELINE_PLATFORMS =
+            Set.of("linux-x86-64", "windows-x86-64");
+
     static String unsupportedCpuMessage(
             String platform, Set<CpuFeature> required, CpuFeatures.Detection detection) {
         List<String> names = required.stream().map(CpuFeature::name).toList();
@@ -405,7 +420,13 @@ public final class NativeLibraryLoader {
                 + generation
                 + ". Detected: "
                 + detection.describe()
-                + ". Provide a compatible build via -D"
+                + ". "
+                + (CPU_BASELINE_PLATFORMS.contains(platform)
+                        ? "Add the "
+                                + CPU_BASELINE_ARTIFACT
+                                + " artifact to the class or module path, or provide"
+                        : "Provide")
+                + " a compatible build via -D"
                 + LIBRARY_PATH_PROPERTY
                 + "=...";
     }
