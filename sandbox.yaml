@@ -62,6 +62,8 @@ mounts:
     target: "/app/parakeet-ffm"
   - bind: "./parakeet-ffm-vulkan"
     target: "/app/parakeet-ffm-vulkan"
+  - bind: "./parakeet-ffm-benchmark"
+    target: "/app/parakeet-ffm-benchmark"
   - bind: "./LICENSE"
     target: "/app/LICENSE"
     readonly: true
