@@ -16,7 +16,8 @@ case $AARCH in
 esac
 
 # Optional build variant (env VARIANT): empty for the CPU library bundled with parakeet-ffm,
-# or "vulkan" for the library bundled with the parakeet-ffm-vulkan add-on.
+# "vulkan" for the library bundled with the parakeet-ffm-vulkan add-on, or "baseline" for the
+# x86-64 SSE4.2 baseline library bundled with the parakeet-ffm-cpu-baseline add-on.
 VARIANT=${VARIANT:-}
 case $VARIANT in
     "")
@@ -25,6 +26,13 @@ case $VARIANT in
     vulkan)
         TARGET_DIR="parakeet-ffm-vulkan/src/main/resources/io/github/jvoiceproject/parakeet/vulkan/native/linux-$FFM_ARCH"
         VARIANT_ARGS=(-DPARAKEET_GGML_VULKAN=ON) ;;
+    baseline)
+        if [ "$FFM_ARCH" != "x86-64" ]; then
+            echo "The baseline variant is only supported on x86_64"
+            exit 1
+        fi
+        TARGET_DIR="parakeet-ffm-cpu-baseline/src/main/resources/io/github/jvoiceproject/parakeet/cpu/baseline/native/linux-$FFM_ARCH"
+        VARIANT_ARGS=(-DPARAKEET_X86_64_V3=OFF) ;;
     *)
         echo "Unsupported variant: ${VARIANT}"
         exit 1 ;;

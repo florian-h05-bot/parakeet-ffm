@@ -25,12 +25,14 @@ import io.github.jvoiceproject.parakeet.spi.NativeLibraryProvider;
 
 import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -356,6 +358,55 @@ public class NativeLibraryLoaderTest {
     }
 
     @Test
+    void unsupportedCpuMessageSuggestsBaselineAddOnWhereAvailable() {
+        Set<CpuFeature> required = EnumSet.allOf(CpuFeature.class);
+        for (String platform : List.of("linux-x86-64", "windows-x86-64")) {
+            String message = NativeLibraryLoader.unsupportedCpuMessage(platform, required, NO_AVX2);
+            assertTrue(
+                    message.contains("io.github.jvoice-project:parakeet-ffm-cpu-baseline"),
+                    message);
+            assertTrue(message.contains("-Dparakeet.library.path"), message);
+        }
+        String message =
+                NativeLibraryLoader.unsupportedCpuMessage("macos-x86-64", required, NO_AVX2);
+        assertFalse(message.contains("parakeet-ffm-cpu-baseline"), message);
+        assertTrue(message.contains("Provide a compatible build via"), message);
+    }
+
+    @Test
+    void loadFallsBackToLowerPriorityCpuLibraryOnCpuWithoutAvx2() throws IOException {
+        // Like the bundled library (priority 0, AVX2) next to parakeet-ffm-cpu-baseline (-100)
+        CpuProvider v3 = new CpuProvider(0, EnumSet.allOf(CpuFeature.class));
+        CpuProvider baseline = new CpuProvider(-100, Set.of());
+        for (String backend : List.of(NativeLibraryLoader.AUTO_BACKEND, "cpu")) {
+            v3.read = false;
+            NativeLibraryLoader.LoadedLibrary library =
+                    NativeLibraryLoader.load(List.of(baseline, v3), backend, () -> NO_AVX2);
+            assertEquals("cpu", library.backend());
+            assertFalse(v3.read, "Library for an unsupported CPU must not be extracted");
+            assertTrue(baseline.read, "Baseline library should be loaded for " + backend);
+        }
+    }
+
+    @Test
+    void loadPrefersHigherPriorityCpuLibraryOnSupportedCpu() throws IOException {
+        CpuProvider v3 = new CpuProvider(0, EnumSet.allOf(CpuFeature.class));
+        CpuProvider baseline = new CpuProvider(-100, Set.of());
+        Map<CpuFeature, Boolean> all = new EnumMap<>(CpuFeature.class);
+        for (CpuFeature feature : CpuFeature.values()) {
+            all.put(feature, true);
+        }
+        NativeLibraryLoader.LoadedLibrary library =
+                NativeLibraryLoader.load(
+                        List.of(baseline, v3),
+                        NativeLibraryLoader.AUTO_BACKEND,
+                        () -> new CpuFeatures.Detection(all, "test"));
+        assertEquals("cpu", library.backend());
+        assertTrue(v3.read, "Higher priority library should be loaded on a supported CPU");
+        assertFalse(baseline.read, "Baseline library must not be loaded on a supported CPU");
+    }
+
+    @Test
     void loadFailsWhenForcedBackendDoesNotSupportCpu() {
         assertThrows(
                 UnsupportedOperationException.class,
@@ -568,6 +619,60 @@ public class NativeLibraryLoaderTest {
         @Override
         public InputStream openLibrary(String platform, String libraryFileName) {
             return delegate.openLibrary(platform, libraryFileName);
+        }
+    }
+
+    /**
+     * Provides the bundled library as a {@code cpu} backend with the given priority and CPU
+     * requirements.
+     */
+    private static final class CpuProvider implements NativeLibraryProvider {
+        private final BundledLibraryProvider delegate = new BundledLibraryProvider();
+        private final int priority;
+        private final Set<CpuFeature> required;
+
+        /** Whether the library stream was read, i.e. the library was extracted. */
+        boolean read;
+
+        CpuProvider(int priority, Set<CpuFeature> required) {
+            this.priority = priority;
+            this.required = required;
+        }
+
+        @Override
+        public String backend() {
+            return "cpu";
+        }
+
+        @Override
+        public int priority() {
+            return priority;
+        }
+
+        @Override
+        public InputStream openLibrary(String platform, String libraryFileName) {
+            InputStream library = delegate.openLibrary(platform, libraryFileName);
+            if (library == null) {
+                return null;
+            }
+            return new FilterInputStream(library) {
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    read = true;
+                    return super.read(b, off, len);
+                }
+
+                @Override
+                public int read() throws IOException {
+                    read = true;
+                    return super.read();
+                }
+            };
+        }
+
+        @Override
+        public Set<CpuFeature> requiredCpuFeatures(String platform) {
+            return required;
         }
     }
 

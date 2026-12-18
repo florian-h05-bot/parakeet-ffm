@@ -24,9 +24,19 @@ COPY scripts/build_linux.sh .
 COPY src src
 
 ARG TARGETARCH
+# Optional build variant, see build_linux.sh: empty for the CPU library bundled with parakeet-ffm,
+# or "baseline" for the x86-64 SSE4.2 baseline library of the parakeet-ffm-cpu-baseline add-on.
+# Both use this image, so they require the same GLIBC version.
+ARG VARIANT=""
 
-RUN TARGETARCH=${TARGETARCH} ./build_linux.sh
+RUN TARGETARCH=${TARGETARCH} VARIANT=${VARIANT} ./build_linux.sh
+
+# Collect the library and its parakeet.properties from the variant's resource directory
+RUN mkdir /export \
+    && find parakeet-ffm*/src/main/resources -path '*/native/linux-*' \
+        \( -name libparakeet.so -o -name parakeet.properties \) -exec cp {} /export/ \; \
+    && ls -l /export && test -f /export/libparakeet.so && test -f /export/parakeet.properties
 
 # Stage 2: Export binaries
 FROM scratch AS export
-COPY --from=native-builder /workspace/parakeet-ffm/src/main/resources/io/github/jvoiceproject/parakeet/native/linux-*/libparakeet.so /workspace/parakeet-ffm/src/main/resources/io/github/jvoiceproject/parakeet/native/linux-*/parakeet.properties /
+COPY --from=native-builder /export/ /

@@ -97,6 +97,12 @@ if(NOT GGML_NATIVE)
         -DGGML_BMI2=${PARAKEET_X86_64_V3_ISA}
         -DGGML_AVX_VNNI=OFF
         -DGGML_AVX512=OFF)
+    if(NOT PARAKEET_X86_64_V3)
+        # voice-detect.cpp compiles winograd.cpp and directconv.cpp (speaker encoders) with
+        # -mavx2 -mfma whenever the compiler supports the flag, without a runtime check. Pre-set
+        # its check_cxx_compiler_flag result so it uses its scalar fallback instead.
+        list(APPEND PARAKEET_CMAKE_ARGS -DVOICEDETECT_HAS_AVX2=OFF)
+    endif()
 endif()
 
 # parakeet.properties, installed next to the library, declares the CPU features the library

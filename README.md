@@ -24,7 +24,7 @@ The library aims to support the following platforms:
 
 On x86_64, the bundled libraries (CPU and Vulkan) require a CPU with AVX2, FMA, F16C and BMI2, i.e. Intel Haswell / AMD Zen or newer.
 On older CPUs (including Atom, Celeron and Pentium J/N), `parakeet-ffm` throws an `UnsupportedOperationException` instead of loading them and crashing the JVM.
-[Build the library for older CPUs](BUILD.md#building-for-older-x86_64-cpus) and pass it with `-Dparakeet.library.path=...`.
+Add the optional [`parakeet-ffm-cpu-baseline`](#older-x86_64-cpus-without-avx2) add-on to support them on Linux and Windows.
 
 The bundled JAR includes the self-contained `libparakeet` shared library.
 `parakeet-ffm` automatically extracts and links the library for the current platform.
@@ -115,6 +115,24 @@ If no Vulkan GPU is found at runtime, the Vulkan library runs on the CPU.
 
 Use the `parakeet.backend` system property to force a library variant without fallback, e.g. `-Dparakeet.backend=cpu`.
 parakeet.cpp uses the first Vulkan device by default; set the `PARAKEET_DEVICE` environment variable (e.g. `PARAKEET_DEVICE=Vulkan1`) to select another GPU, e.g. a discrete GPU next to an integrated one.
+
+### Older x86_64 CPUs (without AVX2)
+
+To support x86_64 CPUs without AVX2, FMA, F16C or BMI2 (older than Intel Haswell / AMD Zen, and many Atom, Celeron and Pentium J/N models) on Linux and Windows, add the `parakeet-ffm-cpu-baseline` add-on next to `parakeet-ffm`:
+
+```xml
+<dependency>
+    <groupId>io.github.jvoice-project</groupId>
+    <artifactId>parakeet-ffm-cpu-baseline</artifactId>
+    <!-- use the same version as parakeet-ffm -->
+    <version>$version</version>
+</dependency>
+```
+
+The add-on bundles a `libparakeet` built for the x86_64 SSE4.2 baseline, which is considerably slower than the bundled library.
+`parakeet-ffm` only loads it if the CPU lacks a feature the bundled library requires, so it is safe to always include it.
+It is a CPU library like the bundled one: `Parakeet.nativeBackend()` returns `cpu`, and `-Dparakeet.backend=cpu` selects it on older CPUs.
+A message naming `parakeet-ffm-cpu-baseline` is logged at level `INFO` when its library is loaded.
 
 ### Logging
 
@@ -252,6 +270,11 @@ Compile the Vulkan variant and install it into the `parakeet-ffm-vulkan` add-on:
 
 - **Linux:** Run `VARIANT=vulkan ./scripts/build_linux.sh`
 
+Compile the x86_64 SSE4.2 baseline variant and install it into the `parakeet-ffm-cpu-baseline` add-on:
+
+- **Linux:** Run `VARIANT=baseline ./scripts/build_linux.sh`
+- **Windows:** Run `set VARIANT=baseline` and `.\scripts\build_win.cmd`
+
 For building with specific hardware acceleration backends (CUDA, Vulkan, Metal) and detailed configuration options, see [BUILD.md](BUILD.md).
 
 ### Building with Docker (Multi-Architecture)
@@ -266,6 +289,12 @@ To build the Vulkan variant (`amd64`, `arm64`) on Ubuntu 24.04 with GLIBC 2.38 c
 
 ```shell
 VARIANT=vulkan ./scripts/build_linux-all.sh
+```
+
+To build the x86_64 SSE4.2 baseline variant (`amd64` only) with GLIBC 2.31 compatibility:
+
+```shell
+VARIANT=baseline ./scripts/build_linux-all.sh
 ```
 
 ### Using a Custom Native Library

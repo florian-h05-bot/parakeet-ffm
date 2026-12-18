@@ -85,7 +85,8 @@ You can build the native library using the provided build scripts or directly vi
 ### Linux
 
 The helper script `./scripts/build_linux.sh` automatically detects the architecture, initializes submodules, and installs the output into `parakeet-ffm/src/main/resources/io/github/jvoiceproject/parakeet/native/linux-<arch>/`.
-With `VARIANT=vulkan`, it builds with the Vulkan backend and installs into the `parakeet-ffm-vulkan` add-on at `parakeet-ffm-vulkan/src/main/resources/io/github/jvoiceproject/parakeet/vulkan/native/linux-<arch>/`:
+With `VARIANT=vulkan`, it builds with the Vulkan backend and installs into the `parakeet-ffm-vulkan` add-on at `parakeet-ffm-vulkan/src/main/resources/io/github/jvoiceproject/parakeet/vulkan/native/linux-<arch>/`.
+With `VARIANT=baseline` (x86_64 only), it builds for the SSE4.2 baseline and installs into the `parakeet-ffm-cpu-baseline` add-on, see [Building for Older x86_64 CPUs](#building-for-older-x86_64-cpus):
 
 ```bash
 # CPU build (portable):
@@ -96,6 +97,9 @@ With `VARIANT=vulkan`, it builds with the Vulkan backend and installs into the `
 
 # Vulkan build for the parakeet-ffm-vulkan add-on:
 VARIANT=vulkan ./scripts/build_linux.sh x86_64
+
+# SSE4.2 baseline build for the parakeet-ffm-cpu-baseline add-on:
+VARIANT=baseline ./scripts/build_linux.sh x86_64
 
 # Vulkan build replacing the bundled CPU library:
 ./scripts/build_linux.sh x86_64 -DPARAKEET_GGML_VULKAN=ON
@@ -114,6 +118,11 @@ Open a **Developer Command Prompt for Visual Studio** (or Developer PowerShell):
 ```cmd
 :: CPU build (portable)
 scripts\build_win.cmd x86-64
+
+:: SSE4.2 baseline build for the parakeet-ffm-cpu-baseline add-on
+set VARIANT=baseline
+scripts\build_win.cmd x86-64
+set VARIANT=
 
 :: Vulkan build
 scripts\build_win.cmd x86-64 -DPARAKEET_GGML_VULKAN=ON
@@ -153,18 +162,27 @@ The portable x86_64 build (`-DPARAKEET_X86_64_V3=ON`, the default) compiles ggml
 Before linking a bundled x86_64 library, `parakeet-ffm` checks that the CPU supports these extensions, since executing an unsupported instruction would crash the JVM with `SIGILL`.
 The build declares the required extensions in a generated `parakeet.properties` installed next to the library (e.g. `required-cpu-features=avx2,fma,f16c,bmi2`), which must be bundled together with it; without it, the library is not loaded.
 
-To run on older CPUs (pre-Haswell Intel, pre-Zen AMD, Atom, Celeron and Pentium J/N), build a baseline library with only SSE4.2 and load it with [`-Dparakeet.library.path`](#making-parakeet-ffm-use-your-custom-build), which is not subject to the check:
+To run on older CPUs (pre-Haswell Intel, pre-Zen AMD, Atom, Celeron and Pentium J/N) on Linux or Windows, add the [`parakeet-ffm-cpu-baseline`](README.md#older-x86_64-cpus-without-avx2) add-on.
+It bundles a library built with `-DPARAKEET_X86_64_V3=OFF`, i.e. with only SSE4.2, which `parakeet-ffm` loads if the CPU lacks a feature its bundled library requires.
+`VARIANT=baseline` builds it locally:
 
 ```bash
 # Linux
-./scripts/build_linux.sh x86_64 -DPARAKEET_X86_64_V3=OFF
+VARIANT=baseline ./scripts/build_linux.sh x86_64
+# Linux, in Docker with GLIBC 2.31 compatibility
+VARIANT=baseline ./scripts/build_linux-all.sh
 ```
 
 ```cmd
 :: Windows
-scripts\build_win.cmd x86-64 -DPARAKEET_X86_64_V3=OFF
+set VARIANT=baseline
+scripts\build_win.cmd x86-64
 ```
 
+`-DPARAKEET_X86_64_V3=OFF` also stops voice-detect.cpp (speaker identification) from compiling its convolution kernels with AVX2 and FMA.
+On Linux, `./scripts/check_baseline_isa.sh <libparakeet.so>` checks that a baseline library uses AVX and BMI instructions only in kernels selected at run time.
+
+To use a baseline library without the add-on, e.g. on other platforms or with other build options, build it with `-DPARAKEET_X86_64_V3=OFF` and load it with [`-Dparakeet.library.path`](#making-parakeet-ffm-use-your-custom-build), which is not subject to the check.
 Alternatively, build for exactly the host CPU with `-DGGML_NATIVE=ON`.
 
 ---
@@ -231,10 +249,13 @@ tasks.withType(JavaExec).configureEach {
 1. The library given by `-Dparakeet.library.path` (no fallback if it fails to load).
 1. The libraries bundled by add-ons on the class or module path, e.g. `parakeet-ffm-vulkan`.
 1. The CPU (and on Apple Silicon Metal) library bundled with `parakeet-ffm`.
+1. The SSE4.2 baseline CPU library bundled by the `parakeet-ffm-cpu-baseline` add-on, if present.
 
 A library fails to link e.g. if a system dependency such as `libvulkan.so.1` is missing or the GLIBC version is too old; a warning is logged and the next library is tried.
 Use `-Dparakeet.backend=cpu` or `-Dparakeet.backend=vulkan` to force a specific library without fallback.
+`-Dparakeet.backend=cpu` covers both CPU libraries.
 Bundled libraries that require CPU features the CPU lacks (on x86_64: AVX2, FMA, F16C and BMI2) are skipped before linking; this check does not apply to `-Dparakeet.library.path`.
+So on such CPUs the baseline library is used, while on newer CPUs the faster library bundled with `parakeet-ffm` is.
 `Parakeet.nativeBackend()` returns the backend of the loaded library.
 
 ## Runtime Device Selection & Fallback
@@ -287,7 +308,7 @@ git submodule update --init --recursive
 
 The CPU lacks instruction set extensions the bundled x86_64 libraries are compiled for, so `parakeet-ffm` refuses to load them instead of crashing the JVM with `SIGILL` (illegal instruction).
 The message lists the detected features.
-[Build a library for older CPUs](#building-for-older-x86_64-cpus) and pass it with `-Dparakeet.library.path=...`.
+On Linux and Windows, add the [`parakeet-ffm-cpu-baseline`](README.md#older-x86_64-cpus-without-avx2) add-on; otherwise [build a library for older CPUs](#building-for-older-x86_64-cpus) and pass it with `-Dparakeet.library.path=...`.
 
 If the JVM crashes with `SIGILL` while loading the library anyway, CPU feature detection was not possible on your JVM; use a custom build as well.
 Enable DEBUG logging for `io.github.jvoiceproject.parakeet.internal` (`System.Logger`) to see the detection result.
