@@ -38,6 +38,13 @@ mounts:
   - bind: "./.gitmodules"
     target: "/app/.gitmodules"
     readonly: true
+  # Sandbox
+  - bind: "./sandbox.yaml"
+    target: "/app/sandbox.yaml"
+    readonly: true
+  - bind: "./.sandbox"
+    target: "/app/.sandbox"
+    readonly: true
   # GitHub
   - bind: "./.github"
     target: "/app/.github"
