@@ -245,8 +245,13 @@ public class GgufMetadataReader {
         }
         if (itemType != GgufMetadataValueType.STRING) {
             // Non-string array: skip elements
-            for (long i = 0; i < count; i++) {
-                skipValue(in, itemType);
+            long itemSize = fixedSize(itemType);
+            if (itemSize > 0) {
+                skipBytes(in, count * itemSize);
+            } else {
+                for (long i = 0; i < count; i++) {
+                    skipValue(in, itemType);
+                }
             }
             return Collections.emptyList();
         }
@@ -260,10 +265,6 @@ public class GgufMetadataReader {
     private static void skipValue(InputStream in, GgufMetadataValueType valueType)
             throws IOException {
         switch (valueType) {
-            case UINT8, INT8, BOOL -> skipBytes(in, 1);
-            case UINT16, INT16 -> skipBytes(in, 2);
-            case UINT32, INT32, FLOAT32 -> skipBytes(in, 4);
-            case UINT64, INT64, FLOAT64 -> skipBytes(in, 8);
             case STRING -> {
                 long len = readLongLe(in);
                 if (len < 0 || len > MAX_STRING_LENGTH) {
@@ -274,15 +275,42 @@ public class GgufMetadataReader {
             case ARRAY -> {
                 GgufMetadataValueType itemType = GgufMetadataValueType.fromOrdinal(readIntLe(in));
                 long count = readLongLe(in);
-                if (count < 0 || count > MAX_ARRAY_COUNT) {
-                    throw new IOException("Excessive array count to skip: " + count);
+                // Skipping does not allocate memory, so unlike when reading an array, no count
+                // limit is needed: a corrupt count runs into the end of the file. Large arrays
+                // are common, e.g. tokenizer vocabularies.
+                if (count < 0) {
+                    throw new IOException("Invalid GGUF array count to skip: " + count);
                 }
-                for (long i = 0; i < count; i++) {
-                    skipValue(in, itemType);
+                long itemSize = fixedSize(itemType);
+                if (itemSize > 0) {
+                    if (count > Long.MAX_VALUE / itemSize) {
+                        throw new IOException("Excessive GGUF array count to skip: " + count);
+                    }
+                    skipBytes(in, count * itemSize);
+                } else {
+                    for (long i = 0; i < count; i++) {
+                        skipValue(in, itemType);
+                    }
                 }
             }
-            default -> throw new IOException("Unknown GGUF value type: " + valueType);
+            default -> skipBytes(in, fixedSize(valueType));
         }
+    }
+
+    /**
+     * Returns the encoded size in bytes of a fixed-size GGUF value type.
+     *
+     * @param valueType value type
+     * @return size in bytes, or -1 for variable-size types (string and array)
+     */
+    private static long fixedSize(GgufMetadataValueType valueType) {
+        return switch (valueType) {
+            case UINT8, INT8, BOOL -> 1;
+            case UINT16, INT16 -> 2;
+            case UINT32, INT32, FLOAT32 -> 4;
+            case UINT64, INT64, FLOAT64 -> 8;
+            case STRING, ARRAY -> -1;
+        };
     }
 
     private static void skipBytes(InputStream in, long count) throws IOException {
