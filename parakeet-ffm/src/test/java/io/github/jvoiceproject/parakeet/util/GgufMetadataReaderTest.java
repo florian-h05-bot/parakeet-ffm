@@ -20,6 +20,7 @@
 package io.github.jvoiceproject.parakeet.util;
 
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -28,7 +29,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -57,7 +60,7 @@ class GgufMetadataReaderTest {
     }
 
     private static byte[] createGgufHeader(int version, List<KvPair> pairs) {
-        ByteBuffer buf = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buf = ByteBuffer.allocate(1 << 20).order(ByteOrder.LITTLE_ENDIAN);
         // Magic
         buf.putInt(0x46554747);
         // Version
@@ -100,6 +103,14 @@ class GgufMetadataReaderTest {
                     buf.put(strBytes);
                 }
                 case 9 -> { // ARRAY
+                    if (value instanceof int[] ints) {
+                        buf.putInt(5); // TYPE_INT32
+                        buf.putLong(ints.length);
+                        for (int i : ints) {
+                            buf.putInt(i);
+                        }
+                        return;
+                    }
                     @SuppressWarnings("unchecked")
                     List<String> list = (List<String>) value;
                     buf.putInt(8); // TYPE_STRING
@@ -178,6 +189,38 @@ class GgufMetadataReaderTest {
         assertTrue(metadata.isVadOnly());
         assertFalse(metadata.isAsr());
         assertFalse(metadata.isBundle());
+    }
+
+    @Test
+    void skipsLargeArrays() throws IOException {
+        // e.g. the Nemotron 3.5 ASR tokenizer vocabulary has 13087 pieces
+        List<String> pieces = IntStream.range(0, 13087).mapToObj(i -> "piece" + i).toList();
+        int[] ints = new int[50000];
+        byte[] ggufBytes =
+                createGgufHeader(
+                        3,
+                        List.of( //
+                                new KvPair("general.architecture", 8, "parakeet"), //
+                                new KvPair("parakeet.tokenizer.pieces", 9, pieces), //
+                                new KvPair("custom.large_int_array", 9, ints), //
+                                new KvPair("general.languages", 9, List.of("de")), //
+                                new KvPair("parakeet.arch", 8, "rnnt") //
+                                ));
+
+        GgufMetadata metadata = reader.parse(new ByteArrayInputStream(ggufBytes));
+        assertEquals("parakeet", metadata.architecture());
+        assertEquals(List.of("de"), metadata.languages());
+        assertEquals("rnnt", metadata.parakeetArch());
+    }
+
+    @Test
+    void throwsIOExceptionOnTruncatedLargeArray() {
+        byte[] ggufBytes =
+                createGgufHeader(
+                        3, List.of(new KvPair("custom.large_int_array", 9, new int[50000])));
+        byte[] truncated = Arrays.copyOf(ggufBytes, ggufBytes.length - 1);
+
+        assertThrows(EOFException.class, () -> reader.parse(new ByteArrayInputStream(truncated)));
     }
 
     @Test
