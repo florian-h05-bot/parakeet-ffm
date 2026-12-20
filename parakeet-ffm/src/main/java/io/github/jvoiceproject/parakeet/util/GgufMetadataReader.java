@@ -30,8 +30,11 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -77,6 +80,9 @@ public class GgufMetadataReader {
     private static final String KEY_GENERAL_ARCHITECTURE = "general.architecture";
     private static final String KEY_GENERAL_LANGUAGES = "general.languages";
     private static final String KEY_PARAKEET_ARCH = "parakeet.arch";
+    private static final String KEY_PARAKEET_PROMPT_DICTIONARY_KEYS =
+            "parakeet.prompt.dictionary.keys";
+    private static final String PROMPT_LANGUAGE_AUTO = "auto";
 
     private static final int MAX_KEY_LENGTH = 512;
     private static final int MAX_STRING_LENGTH = 65536;
@@ -170,6 +176,7 @@ public class GgufMetadataReader {
         String architecture = null;
         List<String> languages = Collections.emptyList();
         String arch = null;
+        List<String> promptLanguages = Collections.emptyList();
 
         for (int i = 0; i < kvCount; i++) {
             String key = readString(in, version);
@@ -206,11 +213,47 @@ public class GgufMetadataReader {
                         skipValue(in, valueType);
                     }
                 }
+                case KEY_PARAKEET_PROMPT_DICTIONARY_KEYS -> {
+                    if (valueType == GgufMetadataValueType.ARRAY) {
+                        promptLanguages = readStringArray(in);
+                    } else {
+                        skipValue(in, valueType);
+                    }
+                }
                 default -> skipValue(in, valueType);
             }
         }
 
+        if (languages.isEmpty()) {
+            languages = toLanguages(promptLanguages);
+        }
+
         return new GgufMetadata(name, architecture, languages, arch);
+    }
+
+    /**
+     * Converts the locales of a prompt dictionary, which prompt-conditioned models such as Nemotron
+     * 3.5 ASR use to select the target language, to supported languages.
+     *
+     * <p>Drops the {@code auto} entry for automatic language detection, and entries without a valid
+     * ISO 639 language subtag, e.g. {@code enGB}. Removes duplicates.
+     *
+     * @param promptLanguages locales from the prompt dictionary
+     * @return supported language tags
+     */
+    private static List<String> toLanguages(List<String> promptLanguages) {
+        Set<String> languages = new LinkedHashSet<>();
+        for (String tag : promptLanguages) {
+            String trimmed = tag.trim();
+            if (PROMPT_LANGUAGE_AUTO.equalsIgnoreCase(trimmed)) {
+                continue;
+            }
+            String language = Locale.forLanguageTag(trimmed).getLanguage();
+            if (language.length() >= 2 && language.length() <= 3) {
+                languages.add(trimmed);
+            }
+        }
+        return List.copyOf(languages);
     }
 
     private static String readString(InputStream in, int version) throws IOException {

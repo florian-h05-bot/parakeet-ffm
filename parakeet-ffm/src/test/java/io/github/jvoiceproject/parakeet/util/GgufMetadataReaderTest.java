@@ -214,6 +214,43 @@ class GgufMetadataReaderTest {
     }
 
     @Test
+    void fallsBackToPromptDictionaryLanguages() throws IOException {
+        byte[] ggufBytes =
+                createGgufHeader(
+                        3,
+                        List.of( //
+                                new KvPair("general.architecture", 8, "parakeet"), //
+                                new KvPair("parakeet.arch", 8, "rnnt"), //
+                                new KvPair(
+                                        "parakeet.prompt.dictionary.keys",
+                                        9,
+                                        List.of(
+                                                "en-US", "en", "enGB", "de-DE", "de", "nah-MX",
+                                                "de", "auto")) //
+                                ));
+
+        GgufMetadata metadata = reader.parse(new ByteArrayInputStream(ggufBytes));
+        assertEquals(List.of("en-US", "en", "de-DE", "de", "nah-MX"), metadata.languages());
+    }
+
+    @Test
+    void prefersGeneralLanguagesOverPromptDictionaryLanguages() throws IOException {
+        byte[] ggufBytes =
+                createGgufHeader(
+                        3,
+                        List.of( //
+                                new KvPair(
+                                        "parakeet.prompt.dictionary.keys",
+                                        9,
+                                        List.of("en-US", "de-DE", "auto")), //
+                                new KvPair("general.languages", 9, List.of("en")) //
+                                ));
+
+        GgufMetadata metadata = reader.parse(new ByteArrayInputStream(ggufBytes));
+        assertEquals(List.of("en"), metadata.languages());
+    }
+
+    @Test
     void throwsIOExceptionOnTruncatedLargeArray() {
         byte[] ggufBytes =
                 createGgufHeader(
