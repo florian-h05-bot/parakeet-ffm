@@ -1,6 +1,9 @@
 # sandbox.yaml - https://docs.microsandbox.dev/cli/configuration
 #
+# Tested with microsandbox 0.7.13 (msb --version).
+#
 # Usage:
+#   - Once per clone: echo ./ > .git/commondir
 #   - Start: msb create --name parakeet-ffm --conf sandbox.yaml
 #   - Update: msb create --name parakeet-ffm --conf sandbox.yaml --replace
 #   - Stop: msb stop parakeet-ffm
@@ -15,11 +18,12 @@
 #   - Overlays in ~/.microsandbox/overlays/ only add env, scripts and secrets,
 #     which merge by key, and never set a network policy or mounts.
 #
-# Note: .git/config is read-only inside the sandbox, so git commands that write
-# repo config (submodule init, remote add, branch --set-upstream) must run on the host.
+# Note: .git/config and submodules are read-only inside the sandbox, so git commands that
+# write them (remote add, branch --set-upstream, submodule update) must run on the host.
 #
 image: "eclipse-temurin:25-jdk-noble"
 workdir: "/app"
+security: restricted
 labels:
   org: "jvoice-project"
   repo: "parakeet-ffm"
@@ -32,6 +36,16 @@ mounts:
     readonly: true
   - bind: "./.git/hooks"
     target: "/app/.git/hooks"
+    readonly: true
+  # Submodule configs and hooks would run on the host just like the main ones
+  - bind: "./.git/modules"
+    target: "/app/.git/modules"
+    readonly: true
+  # Pins git's common dir to .git itself (file content: "./", as JGit rejects ".").
+  # Otherwise the guest could create this file to make host git load config and hooks
+  # from a directory it controls.
+  - bind: "./.git/commondir"
+    target: "/app/.git/commondir"
     readonly: true
   - bind: "./.gitignore"
     target: "/app/.gitignore"
@@ -61,14 +75,21 @@ mounts:
   # Source Code & Build Scripts
   - bind: "./scripts"
     target: "/app/scripts"
-  - bind: "./src"
-    target: "/app/src"
+  # Mounts src/main/native instead of src, so the guest can't rename a parent directory to
+  # swap out the read-only submodule, whose .git file tells host git which config to load.
+  - bind: "./src/main/native"
+    target: "/app/src/main/native"
+  - bind: "./src/main/native/parakeet"
+    target: "/app/src/main/native/parakeet"
+    readonly: true
   - bind: "./pom.xml"
     target: "/app/pom.xml"
   - bind: "./parakeet-ffm"
     target: "/app/parakeet-ffm"
   - bind: "./parakeet-ffm-vulkan"
     target: "/app/parakeet-ffm-vulkan"
+  - bind: "./parakeet-ffm-cpu-baseline"
+    target: "/app/parakeet-ffm-cpu-baseline"
   - bind: "./parakeet-ffm-benchmark"
     target: "/app/parakeet-ffm-benchmark"
   - bind: "./LICENSE"
@@ -96,18 +117,16 @@ network:
   # A non-empty allow list makes egress deny-by-default.
   allow:
     # apt (Ubuntu noble; ports.ubuntu.com serves arm64)
-    - "archive.ubuntu.com"
-    - "security.ubuntu.com"
-    - "ports.ubuntu.com"
+    - "archive.ubuntu.com:tcp:443"
+    - "security.ubuntu.com:tcp:443"
+    - "ports.ubuntu.com:tcp:443"
     # Maven wrapper distribution, dependencies and plugins
-    - "repo.maven.apache.org"
-    # git submodule (mudler/parakeet.cpp)
-    - "github.com"
+    - "repo.maven.apache.org:tcp:443"
     # Test data downloaded by maven-antrun-plugin
-    - "raw.githubusercontent.com"
-    - "huggingface.co"
-    - "*.huggingface.co"
-    - "*.hf.co"
+    - "raw.githubusercontent.com:tcp:443"
+    - "huggingface.co:tcp:443"
+    - "*.huggingface.co:tcp:443"
+    - "*.hf.co:tcp:443"
 shell: "/bin/bash"
 env:
   MAVEN_OPTS: "-Dorg.jline.terminal.dumb=true -Dorg.jline.terminal.exec=false -Dorg.jline.terminal.provider=dumb"
@@ -117,18 +136,19 @@ env:
   GIT_CONFIG_VALUE_0: "/app"
 scripts:
   setup: |
+    sed -i 's|http://|https://|' /etc/apt/sources.list.d/ubuntu.sources
     apt-get update
     apt-get install -y --no-install-recommends unzip git curl cmake build-essential g++
     rm -rf /var/lib/apt/lists/*
-    if git submodule status | grep -q '^-'; then
-      echo "Submodules are not initialised. Run 'git submodule init' on the host, then re-run setup." >&2
+    if git submodule status --recursive | grep -q '^[-+U]'; then
+      echo "Submodules are missing or outdated. Run 'git submodule update --init --recursive' on the host, then re-run setup." >&2
       exit 1
     fi
-    git submodule update --recursive
     # Add the TLS interception CA to the JDK's trust store (Maven); the system store
     # already has it. msb-trust.sh imports /.msb/tls/ca.pem via keytool -cacerts.
+    # Pinned to the commit of v0.7.13.
     curl -fsSL -o /tmp/msb-trust.sh \
-      https://raw.githubusercontent.com/superradcompany/microsandbox/refs/heads/main/scripts/msb-trust/msb-trust.sh
+      https://raw.githubusercontent.com/superradcompany/microsandbox/44c1e63176259e048f42893a5779de8b08fe0ec6/scripts/msb-trust/msb-trust.sh
     sh /tmp/msb-trust.sh java || exit 1
     rm -f /tmp/msb-trust.sh
   native: "./scripts/build_linux.sh"

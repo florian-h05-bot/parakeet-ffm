@@ -3,32 +3,32 @@
 # Use after sandbox.yaml: msb create ... --conf sandbox.yaml --conf .sandbox/net-agent.yaml
 # It replaces the whole network policy of sandbox.yaml, so the build hosts are
 # repeated here. Keep them in sync with sandbox.yaml.
+# Run setup before setup-claude and setup-gh, as it switches apt to HTTPS.
 #
 network:
   policy: public
   # A non-empty allow list makes egress deny-by-default.
   allow:
     # apt (Ubuntu noble; ports.ubuntu.com serves arm64)
-    - "archive.ubuntu.com"
-    - "security.ubuntu.com"
-    - "ports.ubuntu.com"
+    - "archive.ubuntu.com:tcp:443"
+    - "security.ubuntu.com:tcp:443"
+    - "ports.ubuntu.com:tcp:443"
     # Maven wrapper distribution, dependencies and plugins
-    - "repo.maven.apache.org"
-    # git submodule (mudler/parakeet.cpp)
-    - "github.com"
+    - "repo.maven.apache.org:tcp:443"
     # Test data downloaded by maven-antrun-plugin
-    - "raw.githubusercontent.com"
-    - "huggingface.co"
-    - "*.huggingface.co"
-    - "*.hf.co"
+    - "raw.githubusercontent.com:tcp:443"
+    - "huggingface.co:tcp:443"
+    - "*.huggingface.co:tcp:443"
+    - "*.hf.co:tcp:443"
     # Claude Code (claude.yaml overlay)
-    - "claude.ai"               # install.sh, account sign-in
-    - "downloads.claude.ai"     # native installer and auto-updater
-    - "api.anthropic.com"       # Claude API
-    - "platform.claude.com"     # OAuth token exchange and refresh
+    - "claude.ai:tcp:443"               # install.sh, account sign-in
+    - "downloads.claude.ai:tcp:443"     # native installer and auto-updater
+    - "api.anthropic.com:tcp:443"       # Claude API
+    - "platform.claude.com:tcp:443"     # OAuth token exchange and refresh
     # GitHub CLI (gh.yaml overlay)
-    - "cli.github.com"          # apt repository
-    - "api.github.com"
-    - "uploads.github.com"      # release asset uploads
-    - "codeload.github.com"     # archive downloads
-    - "objects.githubusercontent.com"  # release asset downloads
+    - "cli.github.com:tcp:443"          # apt repository
+    - "github.com:tcp:443"              # git over HTTPS, looking up code online
+    - "api.github.com:tcp:443"
+    - "uploads.github.com:tcp:443"      # release asset uploads
+    - "codeload.github.com:tcp:443"     # archive downloads
+    - "objects.githubusercontent.com:tcp:443"  # release asset downloads
