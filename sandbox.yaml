@@ -11,12 +11,9 @@
 #   - Run scripts defined below: msb exec parakeet-ffm -- $script
 #
 # Layout:
-#   - This file holds everything with relative paths (mounts resolve relative to it),
-#     plus the build-only network policy.
-#   - .sandbox/net-agent.yaml replaces the network policy with a complete one that
-#     also allows Claude Code and GitHub. Keep its build hosts in sync with this file.
+#   - This file holds mounts, network policy, and a setup script.
 #   - Overlays in ~/.microsandbox/overlays/ only add env, scripts and secrets,
-#     which merge by key, and never set a network policy or mounts.
+#     which merge by key, and must not set a network policy or mounts.
 #
 # Note: .git/config and submodules are read-only inside the sandbox, so git commands that
 # write them (remote add, branch --set-upstream, submodule update) must run on the host.
@@ -55,9 +52,6 @@ mounts:
   # Sandbox
   - bind: "./sandbox.yaml"
     target: "/app/sandbox.yaml"
-    readonly: true
-  - bind: "./.sandbox"
-    target: "/app/.sandbox"
     readonly: true
   # GitHub
   - bind: "./.github"
@@ -110,7 +104,6 @@ network:
   # Hostname allow rules only work for HTTPS with TLS interception: in strict mode
   # (the default), HTTPS that can't be inspected is denied. The guest's system trust
   # store gets the sandbox CA automatically; Java gets it via msb-trust.sh in setup.
-  # Later files that set policy/allow replace only those keys, so tls carries over.
   tls:
     enabled: true
   policy: public
@@ -127,6 +120,18 @@ network:
     - "huggingface.co:tcp:443"
     - "*.huggingface.co:tcp:443"
     - "*.hf.co:tcp:443"
+    # GitHub Repos, CLI & API
+    - "cli.github.com:tcp:443"          # apt repository
+    - "github.com:tcp:443"              # git over HTTPS
+    - "api.github.com:tcp:443"          # GitHub API
+    - "uploads.github.com:tcp:443"      # release asset uploads
+    - "codeload.github.com:tcp:443"     # archive downloads
+    - "objects.githubusercontent.com:tcp:443"  # release asset downloads
+    # Claude Code
+    - "claude.ai:tcp:443"               # install.sh, account sign-in
+    - "downloads.claude.ai:tcp:443"     # native installer and auto-updater
+    - "api.anthropic.com:tcp:443"       # Claude API
+    - "platform.claude.com:tcp:443"     # OAuth token exchange and refresh
 shell: "/bin/bash"
 env:
   MAVEN_OPTS: "-Dorg.jline.terminal.dumb=true -Dorg.jline.terminal.exec=false -Dorg.jline.terminal.provider=dumb"
