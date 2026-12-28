@@ -500,3 +500,484 @@
  // ---------------------------------------------------------------------------
  // Speaker diarization + speaker-attributed ASR (ABI v7)
  // ---------------------------------------------------------------------------
+--- a/src/mel.cpp
++++ b/src/mel.cpp
+@@ -25,6 +25,10 @@
+     log_guard_ = c.log_zero_guard;
+     per_feature_ = (c.normalize == "per_feature");
+ 
++    // Realize first: on a device backend this swaps in device tensors and frees
++    // the host context, so a tensor pointer taken before it would dangle.
++    pk::ensure_weights_realized(ml);
++
+     // --- Window: lift the Hann window from the GGUF and center-pad to n_fft. ---
+     // NeMo builds torch.hann_window(win_length, periodic=False) and passes it to
+     // torch.stft with win_length < n_fft, so torch zero-pads the window to n_fft,
+--- a/src/streaming.cpp
++++ b/src/streaming.cpp
+@@ -6,6 +6,117 @@
+ 
+ namespace pk {
+ 
++// Detokenize ids[from, to) into a text fragment WITHOUT detokenize()'s global
++// single-leading-space strip, so the fragment can be APPENDED to an existing
++// transcript. Mirrors detokenize() step 1+2 exactly (piece concat, ▁->space).
++// detokenize is prefix-stable (concat + per-byte ▁->space, and the leading-space
++// strip only ever touches byte 0 of the whole string), so appending the fragment
++// for the newly emitted tokens yields a transcript byte-identical to
++// detokenize(all non-special tokens) — without rebuilding it every chunk.
++static std::string detok_fragment(const std::vector<std::string>& pieces,
++                                  const std::vector<int32_t>& ids,
++                                  size_t from, size_t to) {
++    std::string cat;
++    for (size_t i = from; i < to; ++i) {
++        int32_t id = ids[i];
++        if (id >= 0 && (size_t)id < pieces.size()) cat += pieces[(size_t)id];
++    }
++    std::string out;
++    out.reserve(cat.size());
++    for (size_t i = 0; i < cat.size();) {
++        if (i + 3 <= cat.size() &&
++            (unsigned char)cat[i]   == 0xE2 &&
++            (unsigned char)cat[i+1] == 0x96 &&
++            (unsigned char)cat[i+2] == 0x81) {
++            out += ' ';
++            i += 3;
++        } else {
++            out += cat[i++];
++        }
++    }
++    return out;
++}
++
++size_t append_stream_chunk(const std::vector<std::string>& pieces,
++                           const std::vector<int32_t>& emitted,
++                           const std::vector<TokenInfo>& chunk_tokens,
++                           int base_frame, int eou_id, int eob_id,
++                           StreamTextState& st, std::string& text,
++                           std::vector<TokenInfo>& word_tokens) {
++    static const std::string META = "\xe2\x96\x81";
++    size_t taken = 0;
++    for (size_t i = 0; i < emitted.size(); ++i) {
++        const int32_t id = emitted[i];
++        if (id == eou_id || id == eob_id) continue;
++        ++taken;
++        TokenInfo ti = chunk_tokens[i];
++        ti.frame += base_frame;  // local -> absolute encoder frame
++        word_tokens.push_back(ti);
++
++        if (id < 0 || (size_t)id >= pieces.size()) continue;
++        const std::string& piece = pieces[(size_t)id];
++        if (is_special_piece(piece)) {
++            if (st.ends_meta) st.drop_meta = true;
++            continue;
++        }
++        std::string frag = detok_fragment(pieces, emitted, i, i + 1);
++        if (!frag.empty() && frag[0] == ' ' && (st.drop_meta || !st.started)) frag.erase(0, 1);
++        text += frag;
++        st.started = true;
++        st.drop_meta = false;
++        st.ends_meta = piece.size() >= META.size() &&
++                       piece.compare(piece.size() - META.size(), META.size(), META) == 0;
++    }
++    return taken;
++}
++
++size_t regroup_stream_words(const std::vector<TokenInfo>& word_tokens,
++                            const std::vector<std::string>& pieces,
++                            float frame_sec, bool flush_all,
++                            std::vector<Word>& final_words, size_t& cursor,
++                            std::vector<Word>& words, size_t& finalized) {
++    // Re-group ONLY the still-open tail [cursor, end) instead of the whole
++    // session every chunk. Tokens before cursor are already grouped into
++    // final_words and can never change: group_words splits at `▁` word-starts
++    // and its only cross-token effects (the one-token forward lookahead and the
++    // backward punctuation attach) never cross a `▁`-word-start boundary — a
++    // word-start is never punctuation, and the tail's first token opens a word so
++    // no later punct attaches backwards past it. Hence
++    //   group_words([0,cursor)) ++ group_words([cursor,end)) == group_words([0,end))
++    // and final_words ++ tail == the full grouping, byte-for-byte. The last tail
++    // word stays "open" mid-stream (its text/end can still change); flush_all
++    // makes every word final at end-of-stream.
++    const size_t end = word_tokens.size();
++    std::vector<TokenInfo> tail(word_tokens.begin() + (std::ptrdiff_t)cursor,
++                                word_tokens.begin() + (std::ptrdiff_t)end);
++    std::vector<Word> tail_words = group_words(tail, pieces, frame_sec);
++
++    if (flush_all) {
++        for (const Word& w : tail_words) final_words.push_back(w);
++        cursor = word_tokens.size();
++        words = final_words;
++        finalized = words.size();
++    } else {
++        // Move all tail words but the last into final_words and advance the
++        // cursor to the start of the open (trailing) word. The boundary MUST use
++        // group_words' own word-start rule (open_word_start), not "piece starts
++        // with `▁`": a `▁`-prefixed punctuation piece like `▁'` starts with `▁`
++        // yet does not open a word, so scanning for `▁` alone would land the
++        // cursor past the real word start and drop that word from every future
++        // tail (and thus from drain_words()/--timestamps/--json).
++        if (tail_words.size() > 1) {
++            size_t open_rel = open_word_start(tail, pieces);
++            for (size_t i = 0; i + 1 < tail_words.size(); ++i)
++                final_words.push_back(tail_words[i]);
++            cursor += open_rel;
++        }
++        words = final_words;
++        if (!tail_words.empty()) words.push_back(tail_words.back());
++        finalized = words.empty() ? 0 : words.size() - 1;
++    }
++    return tail.size();
++}
++
+ StreamingSession::StreamingSession(const ModelLoader& ml, const std::string& target_lang)
+     : ml_(ml), enc_(ml), pred_(ml), joint_(ml), prompt_(ml) {
+     const ParakeetConfig& cfg = ml.config();
+@@ -54,20 +165,21 @@
+     state_ = rnnt_decode_init(pred_);
+     // eou_id_/eob_id_/frame_sec_ are resolved once in the constructor.
+     enc_frame_ = 0;
+-    non_special_.clear();
++    text_state_ = StreamTextState();
+     text_.clear();
+     text_taken_ = 0;
+     last_chunk_had_eou_ = false;
+     events_.clear();
+     word_tokens_.clear();
+     words_.clear();
++    final_words_.clear();
++    wt_cursor_ = 0;
+     words_finalized_ = 0;
+     words_taken_ = 0;
+ }
+ 
+ void StreamingSession::process_emitted(const std::vector<int32_t>& emitted) {
+     last_chunk_had_eou_ = false;
+-    bool text_changed = false;
+     for (int32_t tok : emitted) {
+         if (tok == eou_id_ || tok == eob_id_) {
+             // EOU/EOB: surface as an event, do NOT add to the text.
+@@ -81,18 +193,13 @@
+             ev.time_sec = ev.encoder_frame * frame_sec_;
+             events_.push_back(ev);
+             last_chunk_had_eou_ = true;
+-        } else {
+-            non_special_.push_back(tok);
+-            text_changed = true;
+         }
+     }
+-    if (text_changed) {
+-        text_ = detokenize(ml_.config().tokenizer_pieces, non_special_);
+-    }
+ }
+ 
+ std::vector<int32_t> StreamingSession::feed_mel_chunk(const std::vector<float>& mel_chunk,
+                                                       int n_frames, bool is_last) {
++    reprocess_this_chunk_ = 0;
+     // 1. Encoder step: the chunk's valid encoder frames, row-major [valid, d_model]
+     //    (d_model fastest) — exactly the orientation rnnt_decode_frames expects.
+     int n_valid = 0;
+@@ -140,8 +247,7 @@
+     //    from the per-token local frame the decoder reported.
+     const size_t prev_events = events_.size();
+     process_emitted(emitted);
+-    // Re-walk emitted to assign the correct absolute frame to each new event,
+-    // and accumulate NON-special tokens (absolute frame) for word grouping.
++    // Re-walk emitted to assign the correct absolute frame to each new event.
+     size_t evi = prev_events;
+     for (size_t i = 0; i < emitted.size(); ++i) {
+         if (emitted[i] == eou_id_ || emitted[i] == eob_id_) {
+@@ -149,12 +255,15 @@
+             events_[evi].encoder_frame = abs_frame;
+             events_[evi].time_sec = abs_frame * frame_sec_;
+             ++evi;
+-        } else {
+-            TokenInfo ti = chunk_tokens[i];
+-            ti.frame += base_frame;  // local -> absolute encoder frame
+-            word_tokens_.push_back(ti);
+         }
+     }
++    // Append the new tokens' text to the running transcript (detokenize is
++    // prefix-stable) instead of re-detokenizing the session history every chunk,
++    // and accumulate the word tokens (absolute frame) for word grouping. EOU/EOB
++    // are events; language tags add no text and no word (group_words drops them).
++    reprocess_this_chunk_ += append_stream_chunk(
++        ml_.config().tokenizer_pieces, emitted, chunk_tokens, base_frame,
++        eou_id_, eob_id_, text_state_, text_, word_tokens_);
+     // Regroup the accumulated tokens; words before the last (still-open) one are
+     // final and become available to drain_words().
+     regroup_words(/*flush_all=*/false);
+@@ -180,6 +289,8 @@
+         state_.last_token = -1;     // SOS sentinel (nothing emitted yet)
+         state_.have_token = false;
+     }
++    if (reprocess_this_chunk_ > max_chunk_reprocess_)
++        max_chunk_reprocess_ = reprocess_this_chunk_;
+     return emitted;
+ }
+ 
+@@ -201,18 +312,9 @@
+ }
+ 
+ void StreamingSession::regroup_words(bool flush_all) {
+-    // Re-run the validated offline grouping over the whole accumulated
+-    // non-special token sequence (it does the punctuation lookahead / refinement
+-    // exactly like the offline transcribe_with_timestamps path). The last word is
+-    // still "open" (its text/end can change when more tokens arrive), so only
+-    // words BEFORE it are considered final mid-stream; flush_all makes every word
+-    // final at end-of-stream.
+-    words_ = group_words(word_tokens_, ml_.config().tokenizer_pieces, frame_sec_f_);
+-    if (words_.empty()) {
+-        words_finalized_ = 0;
+-    } else {
+-        words_finalized_ = flush_all ? words_.size() : (words_.size() - 1);
+-    }
++    reprocess_this_chunk_ += regroup_stream_words(
++        word_tokens_, ml_.config().tokenizer_pieces, frame_sec_f_, flush_all,
++        final_words_, wt_cursor_, words_, words_finalized_);
+     // Never "un-finalize" a word we've already handed out.
+     if (words_finalized_ < words_taken_) words_finalized_ = words_taken_;
+ }
+--- a/src/streaming.hpp
++++ b/src/streaming.hpp
+@@ -31,6 +31,42 @@
+     double  time_sec = 0.0;        // encoder_frame * hop * subsampling / sample_rate
+ };
+ 
++// Text state carried across the chunks of one stream (see append_stream_chunk).
++struct StreamTextState {
++    bool started = false;    // a non-special piece was already appended
++    bool ends_meta = false;  // the last non-special piece ended with `▁`
++    bool drop_meta = false;  // a special piece followed it: next `▁` is redundant
++};
++
++// The text and word-token bookkeeping of one streamed chunk, apart from the
++// model so a test can drive it. For every emitted id except <EOU>/<EOB> (those
++// are events): the matching TokenInfo, moved to absolute frames by `base_frame`,
++// goes to `word_tokens`, and its text is appended to `text`. A special piece such
++// as a language tag adds no text, and a `▁` piece that ends the text before it
++// drops the leading `▁` of the next piece, so the pair gives one space (the text
++// only ever grows, so the first space cannot be taken back). Without special
++// pieces `text` equals detokenize() of the ids. group_words() drops tags and that
++// `▁` from the words the same way as offline. `chunk_tokens[i]` describes
++// `emitted[i]`; its frame is local to the chunk. Returns the number of ids taken.
++size_t append_stream_chunk(const std::vector<std::string>& pieces,
++                           const std::vector<int32_t>& emitted,
++                           const std::vector<TokenInfo>& chunk_tokens,
++                           int base_frame, int eou_id, int eob_id,
++                           StreamTextState& st, std::string& text,
++                           std::vector<TokenInfo>& word_tokens);
++
++// Group the still-open tail of `word_tokens` (from `cursor`) into `words` after
++// final_words, as StreamingSession::regroup_words does after each chunk. Moves
++// the words that can no longer change into `final_words` and advances `cursor`;
++// `flush_all` (end of stream) makes every word final. `words` becomes
++// final_words plus the open word, `finalized` the count of its final words.
++// Returns the number of tokens grouped.
++size_t regroup_stream_words(const std::vector<TokenInfo>& word_tokens,
++                            const std::vector<std::string>& pieces,
++                            float frame_sec, bool flush_all,
++                            std::vector<Word>& final_words, size_t& cursor,
++                            std::vector<Word>& words, size_t& finalized);
++
+ // Cache-aware streaming RNN-T session for the pure-RNNT streaming model
+ // nvidia/parakeet_realtime_eou_120m-v1.
+ //
+@@ -106,6 +142,17 @@
+     // True iff the most recent feed_mel_chunk emitted an <EOU>/<EOB> event.
+     bool last_chunk_had_eou() const { return last_chunk_had_eou_; }
+ 
++    // Diagnostics: high-water mark of how many already-emitted tokens were
++    // REPROCESSED in a single feed_mel_chunk — the count handed to detokenize()
++    // plus the count handed to group_words() that chunk. Incremental decoding
++    // keeps this proportional to one chunk's new tokens (and the open word), so
++    // it stays bounded regardless of session length; rebuilding the running text
++    // / word grouping from the whole history each chunk makes it grow with the
++    // session (O(N^2) total). The streaming regression test asserts it stays
++    // bounded. reset_instrumentation() clears the high-water mark.
++    size_t max_chunk_reprocess() const { return max_chunk_reprocess_; }
++    void reset_instrumentation() { max_chunk_reprocess_ = 0; reprocess_this_chunk_ = 0; }
++
+     // Move out all EOU/EOB events collected so far (drains the queue).
+     std::vector<EouEvent> drain_events();
+ 
+@@ -152,13 +199,18 @@
+     int enc_frame_ = 0;            // running encoder-output frame counter
+ 
+     // Running stripped transcript + delta marker.
+-    std::vector<int32_t> non_special_;  // non-special tokens, for detokenize
++    StreamTextState text_state_;
+     std::string text_;
+     size_t text_taken_ = 0;        // byte offset of text_ already returned
+ 
+     bool last_chunk_had_eou_ = false;
+     std::vector<EouEvent> events_;
+ 
++    // Instrumentation (see max_chunk_reprocess()): tokens reprocessed in the
++    // current feed_mel_chunk, and the high-water mark across all chunks.
++    size_t reprocess_this_chunk_ = 0;
++    size_t max_chunk_reprocess_ = 0;
++
+     // Per-word timestamp accumulation. `word_tokens_` holds the per-token
+     // TokenInfo (absolute frame, conf, span) for the NON-SPECIAL tokens emitted
+     // so far, in emission order — the same input pk::group_words consumes
+@@ -169,6 +221,8 @@
+     // been handed out by drain_words(). finalize() flushes the trailing word.
+     std::vector<TokenInfo> word_tokens_;
+     std::vector<Word> words_;       // last regrouping of word_tokens_
++    std::vector<Word> final_words_; // words already finalized (never regrouped again)
++    size_t wt_cursor_ = 0;          // word_tokens_ index where the open word begins
+     size_t words_finalized_ = 0;    // # of words_ that are final (safe to emit)
+     size_t words_taken_ = 0;        // # of words already returned by drain_words()
+     float frame_sec_f_ = 0.0f;      // frame_sec as float (group_words uses float)
+--- a/src/tokenizer.cpp
++++ b/src/tokenizer.cpp
+@@ -39,16 +39,25 @@
+     return out;
+ }
+ 
++bool is_special_piece(const std::string& piece) {
++    return !piece.empty() &&
++           ((piece.front() == '<' && piece.back() == '>') ||
++            (piece.front() == '[' && piece.back() == ']'));
++}
++
+ std::vector<int32_t> strip_special_tokens(const std::vector<std::string>& pieces,
+                                           const std::vector<int32_t>& ids) {
+     std::vector<int32_t> out;
+     out.reserve(ids.size());
+     for (int32_t id : ids) {
+         if (id >= 0 && (size_t)id < pieces.size()) {
+-            const std::string& piece = pieces[(size_t)id];
+-            if (!piece.empty() &&
+-                ((piece.front() == '<' && piece.back() == '>') ||
+-                 (piece.front() == '[' && piece.back() == ']'))) {
++            if (is_special_piece(pieces[(size_t)id])) {
++                // The model emits a lone `▁` before a language tag; with the tag
++                // gone it would leave a doubled space, so drop it too.
++                if (!out.empty() && (size_t)out.back() < pieces.size() &&
++                    pieces[(size_t)out.back()] == META_SPACE) {
++                    out.pop_back();
++                }
+                 continue;
+             }
+         }
+--- a/src/tokenizer.hpp
++++ b/src/tokenizer.hpp
+@@ -14,7 +14,12 @@
+ // Drop ids whose piece is a bracketed special token (`<...>` or `[...]`, e.g.
+ // language tags like `<en-US>` or `<EOU>`), so they never reach detokenize().
+ // Ordinary SentencePiece content tokens (including `▁`-prefixed word starts)
+-// are left untouched.
++// are left untouched. A lone `▁` piece right before a special piece is dropped
++// with it (it would leave a doubled space once the tag is gone).
+ std::vector<int32_t> strip_special_tokens(const std::vector<std::string>& pieces,
+                                           const std::vector<int32_t>& ids);
++
++// True for a bracketed special piece (`<...>` or `[...]`, e.g. `<en-US>` or
++// `<EOU>`): the rule strip_special_tokens() applies to each id.
++bool is_special_piece(const std::string& piece);
+ } // namespace pk
+--- a/src/transcription.cpp
++++ b/src/transcription.cpp
+@@ -91,9 +91,40 @@
+ 
+ } // namespace
+ 
+-std::vector<Word> group_words(const std::vector<TokenInfo>& tokens,
++// Drop special pieces (language tags) and the lone `▁` piece before each one.
++// `src`, when given, receives for every kept token its index in `tokens_in`.
++static std::vector<TokenInfo> without_special_tokens(const std::vector<TokenInfo>& tokens_in,
++                                                     const std::vector<std::string>& pieces,
++                                                     std::vector<size_t>* src) {
++    auto piece_at = [&](const TokenInfo& t) -> const std::string* {
++        return t.id >= 0 && (size_t)t.id < pieces.size() ? &pieces[(size_t)t.id] : nullptr;
++    };
++    std::vector<TokenInfo> tokens;
++    tokens.reserve(tokens_in.size());
++    if (src) src->clear();
++    for (size_t i = 0; i < tokens_in.size(); ++i) {
++        const TokenInfo& t = tokens_in[i];
++        const std::string* pc = piece_at(t);
++        if (pc && is_special_piece(*pc)) {
++            const std::string* prev = tokens.empty() ? nullptr : piece_at(tokens.back());
++            if (prev && *prev == META_SPACE) {
++                tokens.pop_back();
++                if (src) src->pop_back();
++            }
++            continue;
++        }
++        tokens.push_back(t);
++        if (src) src->push_back(i);
++    }
++    return tokens;
++}
++
++std::vector<Word> group_words(const std::vector<TokenInfo>& tokens_in,
+                               const std::vector<std::string>& pieces,
+                               float frame_sec) {
++    // Language tags such as <en-US> are not words, nor is the bare `▁` piece the
++    // model emits before each one.
++    const std::vector<TokenInfo> tokens = without_special_tokens(tokens_in, pieces, nullptr);
+     std::vector<Word> words;
+     const int n = (int)tokens.size();
+     if (n == 0) return words;
+@@ -345,4 +376,32 @@
+     return (int)dropped;
+ }
+ 
++size_t open_word_start(const std::vector<TokenInfo>& tokens,
++                       const std::vector<std::string>& pieces) {
++    // Same word-start rule group_words applies to select a word's first token:
++    //   (piece != decoded_text)  -> a `▁`-prefixed sub-word, i.e. word_start_cond
++    //   && decoded_text is not punctuation   -> group_words' !curr_punct guard
++    //   && decoded_text != the space delimiter -> group_words' `ct != DELIM`
++    // A `▁`-prefixed punctuation piece like `▁'` (piece != text, but text is
++    // punctuation) is therefore NOT a boundary — matching group_words, which
++    // attaches it to the preceding word instead of starting a new one.
++    const std::set<std::string> punct = extract_punctuation(pieces);
++    const std::string DELIM = " ";
++    auto is_punct = [&](const std::string& s) {
++        return !s.empty() && s != DELIM && punct.count(s) > 0;
++    };
++    // Language tags and the `▁` before them are not words (see group_words), so
++    // look past them; the index returned is into `tokens`.
++    std::vector<size_t> src;
++    const std::vector<TokenInfo> kept = without_special_tokens(tokens, pieces, &src);
++    for (size_t i = kept.size(); i-- > 0;) {
++        int id = kept[i].id;
++        if (id < 0 || (size_t)id >= pieces.size()) continue;
++        const std::string& piece = pieces[(size_t)id];
++        const std::string text = piece_to_text(piece);
++        if (piece != text && text != DELIM && !is_punct(text)) return src[i];
++    }
++    return 0;
++}
++
+ } // namespace pk
+--- a/src/transcription.hpp
++++ b/src/transcription.hpp
+@@ -90,4 +90,23 @@
+ };
+ int apply_word_filter(Transcription& t, const WordFilter& f);
+ 
++// Relative index (into `tokens`) of the first token of the LAST word group_words
++// would emit from `tokens` — i.e. where the still-open (trailing) word begins.
++// Uses group_words' exact word-start rule: a token opens a word iff its raw piece
++// differs from its decoded text (a `▁`-prefixed sub-word) AND that decoded text
++// is not a punctuation mark. Returns 0 if no token qualifies (all
++// continuation/punctuation).
++//
++// StreamingSession uses this to split its accumulated word tokens into an
++// already-finalized prefix and the still-open tail without re-grouping the whole
++// session each chunk. Because group_words never merges across a word-start
++// boundary, group_words(tokens[0,idx)) ++ group_words(tokens[idx,end)) ==
++// group_words(tokens) with the second part being exactly the one open word — the
++// invariant the incremental grouping relies on. Matching group_words' rule here
++// (not just "piece starts with `▁`") is required: a `▁`-prefixed punctuation
++// piece such as `▁'` (space + opening quote) starts with `▁` yet does NOT open a
++// word, so treating it as a boundary would drop the real preceding word.
++size_t open_word_start(const std::vector<TokenInfo>& tokens,
++                       const std::vector<std::string>& pieces);
++
+ } // namespace pk

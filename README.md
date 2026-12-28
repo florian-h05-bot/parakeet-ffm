@@ -316,6 +316,13 @@ Run the test suite and package the JAR:
 
 Maven will automatically download the test models and test audio during `generate-test-resources` and execute the unit and integration tests.
 
+The tests for models that emit language tags are skipped by default, as they need a large model.
+To run them, download [`nemotron-3.5-asr-streaming-0.6b-q4_k.gguf`](https://huggingface.co/mudler/parakeet-cpp-gguf) and point `PARAKEET_NEMOTRON_MODEL` to it:
+
+```shell
+PARAKEET_NEMOTRON_MODEL=/path/to/nemotron-3.5-asr-streaming-0.6b-q4_k.gguf ./mvnw clean verify
+```
+
 ### Benchmarks
 
 The `parakeet-ffm-benchmark` module benchmarks the native backends against each other.
