@@ -8,7 +8,7 @@
 #   - Update: msb create --name parakeet-ffm --conf sandbox.yaml --replace
 #   - Stop: msb stop parakeet-ffm
 #   - Setup Dependencies: msb exec parakeet-ffm -- setup
-#   - Run scripts defined below: msb exec parakeet-ffm -- $script
+#   - Run a command: msb exec parakeet-ffm -- ./mvnw test
 #
 # Layout:
 #   - This file holds mounts, network policy, and a setup script.
@@ -156,6 +156,3 @@ scripts:
       https://raw.githubusercontent.com/superradcompany/microsandbox/44c1e63176259e048f42893a5779de8b08fe0ec6/scripts/msb-trust/msb-trust.sh
     sh /tmp/msb-trust.sh java || exit 1
     rm -f /tmp/msb-trust.sh
-  native: "./scripts/build_linux.sh"
-  test: "./mvnw test"
-  pkg: "./mvnw package"
