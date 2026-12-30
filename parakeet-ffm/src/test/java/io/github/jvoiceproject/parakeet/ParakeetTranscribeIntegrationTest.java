@@ -28,6 +28,8 @@ import io.github.jvoiceproject.parakeet.vad.VadOptions;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -44,6 +46,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIfEnvironmentVariable;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Integration tests for Speech-to-Text transcription (offline, streaming, VAD-segmented).
@@ -58,6 +64,14 @@ public class ParakeetTranscribeIntegrationTest extends ParakeetIntegrationTest {
      * tests still run locally.
      */
     private static final String SLOW_ON_CI = "slow on the CPUs of CI runners";
+
+    /**
+     * Path to a GGUF of nemotron-3.5-asr-streaming-0.6b, which emits language tags such as {@code
+     * <en-US>}. It is too large to download by default, so its tests only run if this is set.
+     */
+    private static final String NEMOTRON_MODEL_ENV = "PARAKEET_NEMOTRON_MODEL";
+
+    private static final String NEMOTRON_MISSING = "no Nemotron model provided";
 
     private static Path modelPath;
     private static Path streamModelPath;
@@ -156,6 +170,65 @@ public class ParakeetTranscribeIntegrationTest extends ParakeetIntegrationTest {
             assertFalse(fullText.isBlank(), "Streaming transcription should produce text");
             System.out.println("Streaming result: " + fullText);
         }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"en-US", "de"})
+    @EnabledIfEnvironmentVariable(
+            named = NEMOTRON_MODEL_ENV,
+            matches = ".+",
+            disabledReason = NEMOTRON_MISSING)
+    void streamingTranscriptionOmitsLanguageTags(String language) throws Exception {
+        try (ParakeetModel model = Parakeet.loadModel(nemotronModelPath())) {
+            float[] pcm = readWavMono16k(audioPath);
+            StringBuilder text = new StringBuilder();
+            List<Word> words = new ArrayList<>();
+
+            try (TranscribeStream stream = model.startTranscribeStream(language)) {
+                int chunkSize = 1600; // 100 ms at 16 kHz
+                for (int offset = 0; offset < pcm.length; offset += chunkSize) {
+                    int end = Math.min(offset + chunkSize, pcm.length);
+                    TranscribeStreamResult res = stream.feed(Arrays.copyOfRange(pcm, offset, end));
+                    text.append(res.text());
+                    words.addAll(res.words());
+                }
+                TranscribeStreamResult fin = stream.finish();
+                text.append(fin.text());
+                words.addAll(fin.words());
+            }
+
+            assertNoLanguageTags(text.toString(), words);
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(
+            named = NEMOTRON_MODEL_ENV,
+            matches = ".+",
+            disabledReason = NEMOTRON_MISSING)
+    void offlineTranscriptionOmitsLanguageTags() {
+        TranscribeOptions options = TranscribeOptions.builder().language("en-US").build();
+        try (ParakeetModel model = Parakeet.loadModel(nemotronModelPath())) {
+            Transcription t = model.transcribeWithTimestamps(audioPath, options);
+            assertNoLanguageTags(t.text(), t.words());
+            assertEquals(t.text(), model.transcribe(audioPath, options));
+        }
+    }
+
+    private static Path nemotronModelPath() {
+        Path path = Path.of(System.getenv(NEMOTRON_MODEL_ENV));
+        assertTrue(Files.exists(path), "Nemotron model file must exist at " + path);
+        return path;
+    }
+
+    private static void assertNoLanguageTags(String text, List<Word> words) {
+        assertTrue(text.contains("portrait"), "Unexpected transcript: " + text);
+        assertFalse(text.matches("(?s).*<[^>]*>.*"), "Language tag in: " + text);
+        assertFalse(text.contains("  "), "Double space in: " + text);
+
+        // The words must be exactly those of the text: no tags, no empty and no missing words
+        assertEquals(List.of(text.strip().split(" ")), words.stream().map(Word::text).toList());
     }
 
     @Test
